@@ -5,8 +5,8 @@
 #include <math.h>
 #include <avr/pgmspace.h>
 
-// Configuration: adjust NUM_QUBITS to scale (2–7 recommended)
-#define NUM_QUBITS 6
+// Configuration: adjust NUM_QUBITS to scale (2–6 recommended)
+#define NUM_QUBITS 7
 #define NUM_STATES (1 << NUM_QUBITS)  // 2^NUM_QUBITS
 
 // LED and button pins (adjust pin numbers to available Arduino pins)
@@ -164,7 +164,6 @@ void applyRY(byte qubit, float angle) {
   float m_i[2][2] = {{0, 0}, {0, 0}};
   applyGeneralSingleGate(qubit, m_r, m_i);
 }
-
 // ===== TWO-QUBIT GATES =====
 // CNOT: control flips target if control is |1>
 void applyCNOT(byte control, byte target) {
@@ -177,15 +176,16 @@ void applyCNOT(byte control, byte target) {
   int tgt_mask = 1 << target;
   
   for(int i = 0; i < NUM_STATES; i++) {
-    // Only swap if control qubit is |1>
+    // Only flip target if control qubit is |1>
     if((i & ctrl_mask) != 0) {
-      int i0 = i & ~tgt_mask;         // Index where target is |0>
-      int i1 = i | tgt_mask;          // Index where target is |1>
+      // Flip the target bit: |...c...t...> -> |...c...(NOT t)...>
+      int j = i ^ tgt_mask;  // XOR flips the target bit
       
-      if(i0 < i1) {  // Avoid double-swapping
-        float temp_r = state_r[i0], temp_i = state_i[i0];
-        state_r[i0] = state_r[i1]; state_i[i0] = state_i[i1];
-        state_r[i1] = temp_r; state_i[i1] = temp_i;
+      // Swap amplitudes: this implements the X on target
+      if(i < j) {  // Avoid double-swap
+        float temp_r = state_r[i], temp_i = state_i[i];
+        state_r[i] = state_r[j]; state_i[i] = state_i[j];
+        state_r[j] = temp_r; state_i[j] = temp_i;
       }
     }
   }
@@ -239,6 +239,7 @@ void applySWAP(byte q0, byte q1) {
 // Decomposition: T†(t), CNOT(c1, t), T(t), CNOT(c0, t), T†(t), CNOT(c1, t), T(t), CNOT(c0, t)
 // Plus T† on c0, T on c1, CNOT(c0, c1), and Hadamard-based phases
 // Standard efficient decomposition uses ~8 gates
+// ===== THREE-QUBIT GATE: CCZ (TOFFOLI) =====
 void applyCCZ(byte c0, byte c1, byte target) {
   if(c0 >= NUM_QUBITS || c1 >= NUM_QUBITS || target >= NUM_QUBITS) {
     Serial.println(F("Error: qubit out of range"));
@@ -250,64 +251,71 @@ void applyCCZ(byte c0, byte c1, byte target) {
     return;
   }
   
-  // Decomposition: CCZ = (I ⊗ I ⊗ T†) · CNOT(c1, t) · (I ⊗ T† ⊗ I) · 
-  //                       CNOT(c0, t) · (I ⊗ I ⊗ T) · CNOT(c1, t) · 
-  //                       (I ⊗ T ⊗ I) · CNOT(c0, t)
-  // Simplified standard form (Nielsen & Chuang):
-  
-  // Create auxiliary single-qubit T† gate matrix
+  // Pre-compute T and T† matrices
   float c = pgm_read_float(&COS_PI_8);
   float s = pgm_read_float(&SIN_PI_8);
   
-  // T† = [[1, 0], [0, cos(-π/8) + i·sin(-π/8)]]
+  float t_r[2][2] = {{1, 0}, {0, c}};
+  float t_i[2][2] = {{0, 0}, {0, s}};
+  
   float tdag_r[2][2] = {{1, 0}, {0, c}};
   float tdag_i[2][2] = {{0, 0}, {0, -s}};
   
   Serial.print(F("CCZ("));
-  Serial.print(c0);
-  Serial.print(F(", "));
-  Serial.print(c1);
-  Serial.print(F(", "));
-  Serial.print(target);
-  Serial.println(F(")"));
+  Serial.print(c0); Serial.print(F(", "));
+  Serial.print(c1); Serial.print(F(", "));
+  Serial.print(target); Serial.println(F(")"));
   
-  // Step 1: T†(target)
-  applyGeneralSingleGate(target, tdag_r, tdag_i);
+  // Standard decomposition (Nielsen & Chuang):
+  // CCZ = CNOT(c0,c1) · T†(c1) · CNOT(c0,c1) · T(c1) · 
+  //       CNOT(c1,t) · T†(t) · CNOT(c0,t) · T(t) · 
+  //       CNOT(c1,t) · T†(t) · CNOT(c0,t) · T(t) · 
+  //       T†(c0) · CNOT(c0,c1)
   
-  // Step 2: CNOT(c1, target)
-  applyCNOT(c1, target);
+  // Phase prep on control qubits
+  applyGeneralSingleGate(c0, tdag_r, tdag_i);  // T†(c0)
   
-  // Step 3: T(target)
-  float t_r[2][2] = {{1, 0}, {0, c}};
-  float t_i[2][2] = {{0, 0}, {0, s}};
-  applyGeneralSingleGate(target, t_r, t_i);
-  
-  // Step 4: CNOT(c0, target)
-  applyCNOT(c0, target);
-  
-  // Step 5: T†(target)
-  applyGeneralSingleGate(target, tdag_r, tdag_i);
-  
-  // Step 6: CNOT(c1, target)
-  applyCNOT(c1, target);
-  
-  // Step 7: T(target)
-  applyGeneralSingleGate(target, t_r, t_i);
-  
-  // Step 8: CNOT(c0, target)
-  applyCNOT(c0, target);
-  
-  // Step 9: T†(c1)
-  applyGeneralSingleGate(c1, tdag_r, tdag_i);
-  
-  // Step 10: CNOT(c0, c1)
+  // Initial CNOT between controls
   applyCNOT(c0, c1);
   
-  // Step 11: T†(c0), T(c1)
-  applyGeneralSingleGate(c0, tdag_r, tdag_i);
+  // Apply T†(c1)
+  applyGeneralSingleGate(c1, tdag_r, tdag_i);
+  
+  // CNOT(c0, c1)
+  applyCNOT(c0, c1);
+  
+  // Apply T(c1)
   applyGeneralSingleGate(c1, t_r, t_i);
   
-  // Step 12: CNOT(c0, c1)
+  // Now the target-interaction block (4 CNOT-T pairs)
+  // CNOT(c1, target)
+  applyCNOT(c1, target);
+  
+  // T†(target)
+  applyGeneralSingleGate(target, tdag_r, tdag_i);
+  
+  // CNOT(c0, target)
+  applyCNOT(c0, target);
+  
+  // T(target)
+  applyGeneralSingleGate(target, t_r, t_i);
+  
+  // CNOT(c1, target)
+  applyCNOT(c1, target);
+  
+  // T†(target)
+  applyGeneralSingleGate(target, tdag_r, tdag_i);
+  
+  // CNOT(c0, target)
+  applyCNOT(c0, target);
+  
+  // T(target)
+  applyGeneralSingleGate(target, t_r, t_i);
+  
+  // Final control-qubit phase correction
+  applyGeneralSingleGate(c1, tdag_r, tdag_i);  // T†(c1)
+  
+  // Final CNOT between controls
   applyCNOT(c0, c1);
 }
 
